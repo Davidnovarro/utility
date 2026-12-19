@@ -21,13 +21,14 @@ BASE_PATH=$(readlink -f "$0" | xargs dirname)
 #Make sure versions are compatible with each other
 INSTALL_KUBE_VERSION_MAJOR='1.35'
 INSTALL_KUBE_VERSION="$INSTALL_KUBE_VERSION_MAJOR.3-1.1"
-CONTAINERD_VERSION="2.1.7"
-RUNC_VERSION="1.4.2"
+CONTAINERD_VERSION="2.3.8"
+RUNC_VERSION="1.5.3"
 CNI_PLUGINS_VERSION="1.9.1"
 CALICO_VERSION="3.31.5"
 POD_NETWORK_CIDR='192.168.0.0/16'
 CALICO_ENCAPSULATION='VXLAN' #IPIPCrossSubnet, IPIP, VXLAN, VXLANCrossSubnet, None : CrossSubnet means packets won't be wrapped (encapsulated) when they are on the same network (OVH cloud has issues with CrossSubnet)
 MAX_PODS_PER_NODE=512
+SYSTEM_RESERVED_MEMORY='1Gi' # RAM the kubelet keeps for the machine itself, so pods can never take all of it
 # ALL_IPVS_OPTIONS="disabled sh rr wrr lc wlc lblc lblcr dh sed nq"
 ALL_IPVS_OPTIONS="disabled rr sh"
 
@@ -185,6 +186,25 @@ RemoveVariable()
 
 #endregion
 
+# needrestart runs after every apt upgrade, also after Ubuntu's unattended security updates.
+# Stop it from restarting containerd or the kubelet by itself; other services still restart (see the 'a' mode set below).
+# This runs before the first apt upgrade below, so this script's own upgrades cannot restart them either.
+# `needrestart -r l` lists the restarts it deferred.
+NEEDRESTART_KUBERNETES_CONF='/etc/needrestart/conf.d/90-kubernetes-no-restart.conf'
+sudo mkdir -p "$(dirname "$NEEDRESTART_KUBERNETES_CONF")" && sudo tee "$NEEDRESTART_KUBERNETES_CONF" >/dev/null <<'EOF' || { echo "Error: cannot write $NEEDRESTART_KUBERNETES_CONF" >&2; exit 1; }
+# Kubernetes node: never restart containerd or the kubelet automatically after package updates; restart them only in a watched rollout.
+$nrconf{override_rc}{qr(^containerd\.service$)} = 0;
+$nrconf{override_rc}{qr(^kubelet\.service$)} = 0;
+EOF
+
+# A re-run on an installed node stops here, before any package step, so it does not upgrade packages on a live node.
+# This works only when the script runs from its first install's folder, where it keeps install_kubernetes_phase.txt;
+# elsewhere it finds no state and starts a fresh install. The drop-in above is written either way.
+if [ $(GetVariable "install_kubernetes_phase" 0) = "FINISHED" ]; then
+    echo "Install phase is FINISHED"
+    exit 0
+fi
+
 sudo mkdir -p /tmp && chmod 1777 /tmp
 sudo gpg -q --refresh-keys --keyserver keyserver.ubuntu.com
 sudo apt -qq --fix-broken install -y
@@ -203,15 +223,12 @@ echo 'Run this command to activate aliases: source ~/.bash_aliases'
 
 # Set needrestart to auto, so it wont ask any questions
 NEEDRESTART_CONF='/etc/needrestart/needrestart.conf'
-grep -v '$nrconf{restart}' $NEEDRESTART_CONF > "$NEEDRESTART_CONF.tmp"; mv "$NEEDRESTART_CONF.tmp" $NEEDRESTART_CONF
-echo '$nrconf{restart} = '"'a';" >> $NEEDRESTART_CONF
+if [ -f $NEEDRESTART_CONF ]; then # without needrestart there is nothing to set, and a stub file would hide its conf.d drop-ins
+    grep -v '$nrconf{restart}' $NEEDRESTART_CONF > "$NEEDRESTART_CONF.tmp"; mv "$NEEDRESTART_CONF.tmp" $NEEDRESTART_CONF
+    echo '$nrconf{restart} = '"'a';" >> $NEEDRESTART_CONF
+fi
 
 #'$nrconf{restart} = 'a';'
-
-if [ $(GetVariable "install_kubernetes_phase" 0) = "FINISHED" ]; then
-    echo "Install phase is FINISHED"
-    exit 0
-fi
 
 #region Install Phase 0
 if [ $(GetVariable "install_kubernetes_phase" 0) = 0 ]; then
@@ -395,6 +412,8 @@ networking:
 apiVersion: kubelet.config.k8s.io/v1beta1
 kind: KubeletConfiguration
 maxPods: $MAX_PODS_PER_NODE
+systemReserved:
+  memory: $SYSTEM_RESERVED_MEMORY
 EOF
 
 if [ $IPVS_SCHEDULER != "disabled" ]; then
