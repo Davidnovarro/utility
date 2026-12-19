@@ -197,6 +197,14 @@ $nrconf{override_rc}{qr(^containerd\.service$)} = 0;
 $nrconf{override_rc}{qr(^kubelet\.service$)} = 0;
 EOF
 
+# A re-run on an installed node stops here, before any package step, so it does not upgrade packages on a live node.
+# This works only when the script runs from its first install's folder, where it keeps install_kubernetes_phase.txt;
+# elsewhere it finds no state and starts a fresh install. The drop-in above is written either way.
+if [ $(GetVariable "install_kubernetes_phase" 0) = "FINISHED" ]; then
+    echo "Install phase is FINISHED"
+    exit 0
+fi
+
 sudo mkdir -p /tmp && chmod 1777 /tmp
 sudo gpg -q --refresh-keys --keyserver keyserver.ubuntu.com
 sudo apt -qq --fix-broken install -y
@@ -221,11 +229,6 @@ if [ -f $NEEDRESTART_CONF ]; then # without needrestart there is nothing to set,
 fi
 
 #'$nrconf{restart} = 'a';'
-
-if [ $(GetVariable "install_kubernetes_phase" 0) = "FINISHED" ]; then
-    echo "Install phase is FINISHED"
-    exit 0
-fi
 
 #region Install Phase 0
 if [ $(GetVariable "install_kubernetes_phase" 0) = 0 ]; then
