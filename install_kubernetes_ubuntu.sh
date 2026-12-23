@@ -11,7 +11,6 @@
 # https://projectcalico.docs.tigera.io/getting-started/kubernetes/quickstart
 # https://youtu.be/lkXLsD6-4jA
 # https://github.com/gary-RR/myYouTube_kube-proxy_modes
-# https://devopstales.github.io/kubernetes/k8s-ipvs/
 # https://medium.com/@initcron/how-to-increase-the-number-of-pods-limit-per-kubernetes-node-877dcec5e4fa
 # https://kubesail.com/blog/dedicated-kubernetes-on-hetzner
 #Get script location base path
@@ -29,8 +28,7 @@ POD_NETWORK_CIDR='192.168.0.0/16'
 CALICO_ENCAPSULATION='VXLAN' #IPIPCrossSubnet, IPIP, VXLAN, VXLANCrossSubnet, None : CrossSubnet means packets won't be wrapped (encapsulated) when they are on the same network (OVH cloud has issues with CrossSubnet)
 MAX_PODS_PER_NODE=512
 SYSTEM_RESERVED_MEMORY='1Gi' # RAM the kubelet keeps for the machine itself, so pods can never take all of it
-# ALL_IPVS_OPTIONS="disabled sh rr wrr lc wlc lblc lblcr dh sed nq"
-ALL_IPVS_OPTIONS="disabled rr sh"
+MIN_KERNEL_VERSION='5.13' # kube-proxy's nftables mode needs this Linux kernel or newer: Ubuntu 22.04 and later have it
 
 #region FUNCTIONS
 ReadYesNo()
@@ -205,6 +203,13 @@ if [ $(GetVariable "install_kubernetes_phase" 0) = "FINISHED" ]; then
     exit 0
 fi
 
+# On an older kernel kube-proxy does not start, so stop before installing anything.
+OLDEST_KERNEL_VERSION=$(printf '%s\n' "$MIN_KERNEL_VERSION" "$(uname -r)" | sort -V | head -n 1)
+if [ "$OLDEST_KERNEL_VERSION" != "$MIN_KERNEL_VERSION" ]; then
+    echo "Error: this machine runs Linux kernel $(uname -r), Kubernetes networking here needs $MIN_KERNEL_VERSION or newer. Install Ubuntu 22.04 or later" >&2
+    exit 1
+fi
+
 sudo mkdir -p /tmp && chmod 1777 /tmp
 sudo gpg -q --refresh-keys --keyserver keyserver.ubuntu.com
 sudo apt -qq --fix-broken install -y
@@ -263,17 +268,8 @@ if [ $(GetVariable "install_kubernetes_phase" 0) = 0 ]; then
         echo "${EXTERNAL_IP} ${HOST_NAME}" >> "/etc/hosts"
     fi
 
-    # Install IPVS
-    sudo mkdir -p /tmp && chmod 1777 /tmp
-    sudo apt-get -qq update -y
-    sudo apt-get upgrade -y
-    sudo apt-get install -y ipset ipvsadm
-    #Adding kernel modules required by IPVS to load on boot time
-    printf "ip_vs\nip_vs_rr\nip_vs_wrr\nip_vs_sh\nnf_conntrack\n" | tee /etc/modules-load.d/ipvs.conf > /dev/null 2>/dev/null
-    modprobe ip_vs
-    modprobe ip_vs_rr
-    modprobe ip_vs_wrr
-    modprobe ip_vs_sh
+    #Adding the kernel module kube-proxy uses to track connections to load on boot time
+    printf "nf_conntrack\n" | tee /etc/modules-load.d/nf_conntrack.conf > /dev/null 2>/dev/null
     modprobe nf_conntrack
 
     # Install Containerd : https://kubernetes.io/docs/setup/production-environment/container-runtimes/
@@ -364,20 +360,6 @@ if [ $(GetVariable "install_kubernetes_phase" 0) = 1 ]; then
 ReadYesNo "Is this a Master Node?"
 IS_MASTER_NODE=$YES
 
-if $IS_MASTER_NODE; then
-    echo 'Please select IPVS scheduling option: https://linux.die.net/man/8/ipvsadm'
-    echo '  disabled, rr: are good options for Game Server cluster'
-    echo '  sh: Source Hashing is required for Party cluster'
-
-    PS3='Please select IPVS scheduling option: '
-
-    select IPVS_SCHEDULER in $ALL_IPVS_OPTIONS
-    do
-        if [[ " $ALL_IPVS_OPTIONS " = *" $IPVS_SCHEDULER "* ]]; then
-            break
-        fi
-    done
-fi
 echo "Starting install phase 1"
 sudo mkdir -p /tmp && chmod 1777 /tmp
 sudo apt-get -qq update -y
@@ -398,6 +380,8 @@ fi
 
 if $IS_MASTER_NODE; then
 
+# kube-proxy (it sends Service traffic to pods) runs in nftables mode: Kubernetes removes the older IPVS mode.
+# To keep each client on one pod (sticky sessions), set 'sessionAffinity: ClientIP' on that Service; no cluster setting is needed.
 cat > kubeadm.yaml <<EOF
 apiVersion: kubeadm.k8s.io/v1beta4
 kind: InitConfiguration
@@ -414,28 +398,15 @@ kind: KubeletConfiguration
 maxPods: $MAX_PODS_PER_NODE
 systemReserved:
   memory: $SYSTEM_RESERVED_MEMORY
-EOF
-
-if [ $IPVS_SCHEDULER != "disabled" ]; then
-    cat >> kubeadm.yaml <<EOF
 ---
 apiVersion: kubeproxy.config.k8s.io/v1alpha1
 kind: KubeProxyConfiguration
-mode: ipvs
-ipvs:
-  scheduler: $IPVS_SCHEDULER
+mode: nftables
 EOF
-fi
     #Initialize Kubernetes Cluster 
     kubeadm init --config kubeadm.yaml --ignore-preflight-errors=all --skip-token-print --skip-certificate-key-print
     
     export KUBECONFIG='/etc/kubernetes/admin.conf'
-
-    # Deprecated, we assign scheduler option in kubeadm.yaml file, but this lines could be helpfull to modify the scheduler post install though     
-    # if [ $IPVS_SCHEDULER != "disabled" ]; then
-    #    kubectl get configmap kube-proxy -n kube-system -o yaml | sed -e "s|scheduler: \"\"|scheduler: ${IPVS_SCHEDULER}|" | kubectl apply -f -
-    #    kubectl delete pods -l k8s-app=kube-proxy -n kube-system
-    # fi
 
     #Deploy Calico network
     kubectl create -f https://raw.githubusercontent.com/projectcalico/calico/v$CALICO_VERSION/manifests/tigera-operator.yaml
