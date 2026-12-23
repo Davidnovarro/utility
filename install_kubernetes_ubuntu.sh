@@ -203,7 +203,7 @@ if [ $(GetVariable "install_kubernetes_phase" 0) = "FINISHED" ]; then
     exit 0
 fi
 
-# On an older kernel kube-proxy does not start, so stop before the first change.
+# On an older kernel kube-proxy does not start, so stop before installing anything.
 OLDEST_KERNEL_VERSION=$(printf '%s\n' "$MIN_KERNEL_VERSION" "$(uname -r)" | sort -V | head -n 1)
 if [ "$OLDEST_KERNEL_VERSION" != "$MIN_KERNEL_VERSION" ]; then
     echo "Error: this machine runs Linux kernel $(uname -r), Kubernetes networking here needs $MIN_KERNEL_VERSION or newer. Install Ubuntu 22.04 or later" >&2
